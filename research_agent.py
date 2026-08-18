@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-research_agent.py – Ask a research question and get an answer from an AI model.
+research_agent.py – A tool-using research agent in pure Python.
 
 Reads API_BASE_URL, API_KEY and MODEL from a .env file in the same directory.
 Uses the OpenAI-compatible chat completions API over plain HTTP.
 
 Usage:
-  python3 research_agent.py                  # interactive research agent
+  python3 research_agent.py                  # run the research agent
   python3 research_agent.py search <query>   # test web search
   python3 research_agent.py fetch <url>      # test webpage fetching
 """
 
+import json
 import os
+import re
 import sys
 import time
 
@@ -27,9 +29,29 @@ USER_AGENT = (
     "Chrome/120.0.0.0 Safari/537.36"
 )
 
-REQUEST_TIMEOUT = 60   # seconds
-MAX_RETRIES     = 3
-DEFAULT_WAIT    = 2    # seconds to wait on 429 (no Retry-After) or 5xx
+REQUEST_TIMEOUT = 60   # seconds per HTTP request
+MAX_RETRIES     = 3    # retries on 429 or 5xx
+DEFAULT_WAIT    = 2    # seconds to wait when no Retry-After header
+MAX_STEPS       = 6    # maximum agent steps before giving up
+
+# The instructions sent to the model on every step.
+# MAX_STEPS appears here so the number the model is told always matches the one enforced.
+SYSTEM_PROMPT = f"""You are a research agent. On each step you choose exactly one action.
+Reply with ONLY a JSON object — no prose, no markdown, no explanation outside the JSON.
+
+Choose from these three shapes:
+
+  {{"reason": "one short sentence", "action": "SEARCH", "query": "..."}}
+  {{"reason": "one short sentence", "action": "READ",   "url": "..."}}
+  {{"reason": "one short sentence", "action": "FINISH", "report": "..."}}
+
+SEARCH  – searches the web and returns up to 5 results with title, URL, and snippet.
+READ    – fetches a webpage and returns its visible text (up to 2000 characters).
+          Pages often contain menus, ads, and navigation clutter – look past it.
+FINISH  – ends the research. Write the report in the "report" field using these sections:
+          Question, Findings, Comparison, Recommendation, Sources.
+
+You have at most {MAX_STEPS} steps total. Choose FINISH before you run out."""
 
 
 # ---------------------------------------------------------------------------
@@ -112,10 +134,11 @@ def read_webpage(url):
 # API call
 # ---------------------------------------------------------------------------
 
-def call_model(base_url, api_key, model, prompt):
+def call_model(base_url, api_key, model, messages):
     """
-    POST a chat completion request to the model and return the reply text.
+    POST a chat completion request and return the reply text.
 
+    Accepts a full messages list (OpenAI format).
     Retries up to MAX_RETRIES times on 429 and 5xx responses.
     Stops immediately on any other error.
     """
@@ -127,13 +150,12 @@ def call_model(base_url, api_key, model, prompt):
         "User-Agent": USER_AGENT,
     }
     body = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "model":    model,
+        "messages": messages,
     }
 
     for attempt in range(1, MAX_RETRIES + 1):
 
-        # --- send the request ---
         try:
             response = requests.post(
                 endpoint,
@@ -151,13 +173,11 @@ def call_model(base_url, api_key, model, prompt):
             print(f"{type(exc).__name__}: {exc}")
             sys.exit(1)
 
-        # --- handle rate limiting (429) ---
         if response.status_code == 429:
             if attempt == MAX_RETRIES:
                 print(f"Rate limited. Giving up after {MAX_RETRIES} attempts.")
                 print("Response body:", response.text)
                 sys.exit(1)
-
             retry_after = response.headers.get("Retry-After")
             if retry_after:
                 wait = float(retry_after)
@@ -165,17 +185,14 @@ def call_model(base_url, api_key, model, prompt):
             else:
                 wait = DEFAULT_WAIT
                 print(f"Rate limited (no Retry-After header). Waiting {wait} seconds before retry {attempt + 1}...")
-
             time.sleep(wait)
             continue
 
-        # --- handle server errors (5xx) ---
         if response.status_code >= 500:
             if attempt == MAX_RETRIES:
                 print(f"Server error {response.status_code}. Giving up after {MAX_RETRIES} attempts.")
                 print("Response body:", response.text)
                 sys.exit(1)
-
             print(
                 f"Server error {response.status_code} on attempt {attempt}. "
                 f"Waiting {DEFAULT_WAIT} seconds before retry {attempt + 1}..."
@@ -183,13 +200,11 @@ def call_model(base_url, api_key, model, prompt):
             time.sleep(DEFAULT_WAIT)
             continue
 
-        # --- handle any other non-2xx status ---
         if not response.ok:
             print(f"HTTP {response.status_code} error")
             print("Response body:", response.text)
             sys.exit(1)
 
-        # --- parse JSON ---
         try:
             data = response.json()
         except ValueError as exc:
@@ -197,7 +212,6 @@ def call_model(base_url, api_key, model, prompt):
             print("Response body:", response.text)
             sys.exit(1)
 
-        # --- extract the reply text ---
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
@@ -207,8 +221,148 @@ def call_model(base_url, api_key, model, prompt):
 
         return content
 
-    # Unreachable – all retry paths call sys.exit above.
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Agent helpers
+# ---------------------------------------------------------------------------
+
+def parse_action(raw):
+    """
+    Parse a JSON action from the model's reply.
+    Strips markdown code fences if present, then parses.
+    Returns the parsed dict, or None if parsing fails.
+    """
+    text = raw.strip()
+
+    # Remove ```json ... ``` or ``` ... ``` wrappers
+    match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
+    if match:
+        text = match.group(1).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def format_history(history):
+    """Format the agent's step history into readable text for the model prompt."""
+    if not history:
+        return "None yet."
+
+    lines = []
+    for entry in history:
+        n      = entry["step"]
+        action = entry["action"]
+
+        if action == "SEARCH":
+            lines.append(f"Step {n}: SEARCH  query={repr(entry['query'])}")
+            results = entry["result"]
+            if results:
+                for i, r in enumerate(results, 1):
+                    lines.append(f"  [{i}] {r['title']}")
+                    lines.append(f"       URL: {r['url']}")
+                    lines.append(f"       {r['snippet']}")
+            else:
+                lines.append("  No results returned.")
+
+        elif action == "READ":
+            lines.append(f"Step {n}: READ  url={entry['url']}")
+            text = entry["result"]
+            if text:
+                lines.append(f"  Text: {text}")
+            else:
+                lines.append("  Page could not be loaded or returned no text.")
+
+    return "\n".join(lines)
+
+
+def build_messages(question, history, step):
+    """Build the messages list to send to the model for this step."""
+    remaining = MAX_STEPS - step + 1
+    user_content = (
+        f"Research question: {question}\n"
+        f"\n"
+        f"Steps used: {step - 1} of {MAX_STEPS}. Steps remaining: {remaining}.\n"
+        f"\n"
+        f"History:\n"
+        f"{format_history(history)}\n"
+        f"\n"
+        f"What is your next action?"
+    )
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user",   "content": user_content},
+    ]
+
+
+def print_report(question, report):
+    """Print the final research brief."""
+    print("\n" + "=" * 60)
+    print("RESEARCH BRIEF")
+    print("=" * 60)
+    print(f"Question: {question}\n")
+    print(report)
+    print("=" * 60)
+
+
+# ---------------------------------------------------------------------------
+# Agent loop
+# ---------------------------------------------------------------------------
+
+def run_agent(settings, question):
+    """Run the tool-using agent loop until FINISH or the step limit is reached."""
+    history = []
+
+    for step in range(1, MAX_STEPS + 1):
+        print(f"\n--- Step {step} of {MAX_STEPS} ---")
+
+        messages = build_messages(question, history, step)
+        raw = call_model(
+            base_url=settings["API_BASE_URL"],
+            api_key=settings["API_KEY"],
+            model=settings["MODEL"],
+            messages=messages,
+        )
+
+        action = parse_action(raw)
+        if action is None:
+            print("Could not parse the model's reply as JSON.")
+            print("Raw reply:", raw)
+            sys.exit(1)
+
+        reason      = action.get("reason", "")
+        action_type = action.get("action", "").upper()
+
+        print(f"Reason : {reason}")
+        print(f"Action : {action_type}")
+
+        if action_type == "SEARCH":
+            query   = action.get("query", "")
+            results = search_web(query)
+            summary = f"{len(results)} result(s)" if results else "no results (search failed)"
+            print(f"Result : searched '{query}' → {summary}")
+            history.append({"step": step, "action": "SEARCH", "query": query, "result": results})
+
+        elif action_type == "READ":
+            url  = action.get("url", "")
+            text = read_webpage(url)
+            summary = f"{len(text)} characters" if text else "failed to load"
+            print(f"Result : fetched page → {summary}")
+            history.append({"step": step, "action": "READ", "url": url, "result": text})
+
+        elif action_type == "FINISH":
+            report = action.get("report", "")
+            print_report(question, report)
+            return
+
+        else:
+            print(f"Unknown action '{action_type}'. Stopping.")
+            sys.exit(1)
+
+    print(f"\nStep limit of {MAX_STEPS} reached without a FINISH action. Research incomplete.")
 
 
 # ---------------------------------------------------------------------------
@@ -226,19 +380,8 @@ def main():
         print("No question entered. Exiting.")
         sys.exit(1)
 
-    print(f"\nResearch question: {question}")
-    print("\nContacting model, please wait...\n")
-
-    answer = call_model(
-        base_url=settings["API_BASE_URL"],
-        api_key=settings["API_KEY"],
-        model=settings["MODEL"],
-        prompt=question,
-    )
-
-    print("Answer:")
-    print("-" * 40)
-    print(answer)
+    print(f"\nResearch question: {question}\n")
+    run_agent(settings, question)
 
 
 if __name__ == "__main__":
