@@ -4,6 +4,11 @@ research_agent.py – Ask a research question and get an answer from an AI model
 
 Reads API_BASE_URL, API_KEY and MODEL from a .env file in the same directory.
 Uses the OpenAI-compatible chat completions API over plain HTTP.
+
+Usage:
+  python3 research_agent.py                  # interactive research agent
+  python3 research_agent.py search <query>   # test web search
+  python3 research_agent.py fetch <url>      # test webpage fetching
 """
 
 import os
@@ -11,9 +16,11 @@ import sys
 import time
 
 import requests
+from bs4 import BeautifulSoup
+from ddgs import DDGS
 from dotenv import load_dotenv
 
-# A browser-style User-Agent is required – some providers return 403 without it.
+# A browser-style User-Agent is required – many sites and some APIs return 403 without it.
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -51,6 +58,54 @@ def load_settings():
         sys.exit(1)
 
     return settings
+
+
+# ---------------------------------------------------------------------------
+# Web tools
+# ---------------------------------------------------------------------------
+
+def search_web(query):
+    """Search the web for a query and return up to 5 results, each with a title, URL, and snippet."""
+    try:
+        with DDGS() as ddgs:
+            raw = list(ddgs.text(query, max_results=5))
+    except Exception as exc:
+        print(f"Search failed: {type(exc).__name__}: {exc}")
+        return []
+
+    return [
+        {
+            "title":   r.get("title", ""),
+            "url":     r.get("href", ""),
+            "snippet": r.get("body", ""),
+        }
+        for r in raw
+    ]
+
+
+def read_webpage(url):
+    """Fetch a webpage and return its visible text, stripped of HTML, capped at 2000 characters."""
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.exceptions.RequestException as exc:
+        print(f"{type(exc).__name__} fetching {url}: {exc}")
+        return ""
+
+    if not response.ok:
+        print(f"HTTP {response.status_code} fetching {url}")
+        return ""
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+
+    text = soup.get_text(separator=" ", strip=True)
+    return text[:2000]
 
 
 # ---------------------------------------------------------------------------
@@ -187,4 +242,29 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "search":
+        query = " ".join(sys.argv[2:])
+        if not query:
+            print("Usage: python3 research_agent.py search <query>")
+            sys.exit(1)
+        results = search_web(query)
+        if not results:
+            print("No results found.")
+        for i, r in enumerate(results, 1):
+            print(f"\n[{i}] {r['title']}")
+            print(f"    URL:     {r['url']}")
+            print(f"    Snippet: {r['snippet']}")
+
+    elif len(sys.argv) >= 2 and sys.argv[1] == "fetch":
+        url = sys.argv[2] if len(sys.argv) >= 3 else ""
+        if not url:
+            print("Usage: python3 research_agent.py fetch <url>")
+            sys.exit(1)
+        text = read_webpage(url)
+        if not text:
+            print("No text returned.")
+        else:
+            print(text)
+
+    else:
+        main()
