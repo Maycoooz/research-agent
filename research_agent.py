@@ -7,6 +7,7 @@ Uses the OpenAI-compatible chat completions API over plain HTTP.
 
 Usage:
   python3 research_agent.py                  # run the research agent
+  python3 research_agent.py --eval           # run the agent then evaluate the result
   python3 research_agent.py search <query>   # test web search
   python3 research_agent.py fetch <url>      # test webpage fetching
 """
@@ -356,20 +357,80 @@ def run_agent(settings, question):
         elif action_type == "FINISH":
             report = action.get("report", "")
             print_report(question, report)
-            return
+            return {"history": history, "report": report, "steps_used": step, "finished": True}
 
         else:
             print(f"Unknown action '{action_type}'. Stopping.")
             sys.exit(1)
 
     print(f"\nStep limit of {MAX_STEPS} reached without a FINISH action. Research incomplete.")
+    return {"history": history, "report": "", "steps_used": MAX_STEPS, "finished": False}
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+def evaluate(result):
+    """
+    Check five properties of a completed run. Reads state and output directly —
+    does not ask the model to assess itself.
+    Returns a list of (description, passed) tuples.
+    """
+    history = result["history"]
+    report  = result.get("report") or ""
+    checks  = []
+
+    # 1. Search tool used at least once
+    searched = any(e["action"] == "SEARCH" for e in history)
+    checks.append(("Search tool used at least once", searched))
+
+    # 2. More than one distinct source consulted
+    # Count every URL seen: URLs returned by searches + URLs fetched via READ.
+    sources = set()
+    for entry in history:
+        if entry["action"] == "READ" and entry.get("url"):
+            sources.add(entry["url"])
+        if entry["action"] == "SEARCH":
+            for r in (entry.get("result") or []):
+                if r.get("url"):
+                    sources.add(r["url"])
+    checks.append(("More than one distinct source consulted", len(sources) > 1))
+
+    # 3. Run stayed within the step limit
+    checks.append((f"Run finished within the {MAX_STEPS}-step limit", result["finished"]))
+
+    # 4. Brief contains a recommendation
+    has_rec = "recommendation" in report.lower()
+    checks.append(("Brief contains a recommendation", has_rec))
+
+    # 5. Brief lists at least three sources (distinct URLs in the report text)
+    import string
+    raw_urls = re.findall(r"https?://\S+", report)
+    urls_in_report = {u.rstrip(string.punctuation) for u in raw_urls}
+    checks.append(("Brief lists at least three sources", len(urls_in_report) >= 3))
+
+    return checks
+
+
+def print_evaluation(checks):
+    """Print PASS/FAIL for each check and a total score."""
+    score = sum(1 for _, passed in checks if passed)
+    print("\n" + "=" * 60)
+    print("EVALUATION")
+    print("=" * 60)
+    for label, passed in checks:
+        mark = "PASS" if passed else "FAIL"
+        print(f"  [{mark}] {label}")
+    print(f"\nScore: {score} / {len(checks)}")
+    print("=" * 60)
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main():
+def main(eval_mode=False):
     settings = load_settings()
 
     print("Research Agent")
@@ -381,7 +442,11 @@ def main():
         sys.exit(1)
 
     print(f"\nResearch question: {question}\n")
-    run_agent(settings, question)
+    result = run_agent(settings, question)
+
+    if eval_mode:
+        checks = evaluate(result)
+        print_evaluation(checks)
 
 
 if __name__ == "__main__":
@@ -408,6 +473,9 @@ if __name__ == "__main__":
             print("No text returned.")
         else:
             print(text)
+
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--eval":
+        main(eval_mode=True)
 
     else:
         main()
