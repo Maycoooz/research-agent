@@ -33,7 +33,7 @@ USER_AGENT = (
 REQUEST_TIMEOUT = 60   # seconds per HTTP request
 MAX_RETRIES     = 3    # retries on 429 or 5xx
 DEFAULT_WAIT    = 2    # seconds to wait when no Retry-After header
-MAX_STEPS       = 6    # maximum agent steps before giving up
+MAX_STEPS       = 8    # maximum agent steps before giving up
 
 # The instructions sent to the model on every step.
 # MAX_STEPS appears here so the number the model is told always matches the one enforced.
@@ -47,10 +47,20 @@ Choose from these three shapes:
   {{"reason": "one short sentence", "action": "FINISH", "report": "..."}}
 
 SEARCH  – searches the web and returns up to 5 results with title, URL, and snippet.
-READ    – fetches a webpage and returns its visible text (up to 2000 characters).
+READ    – fetches a webpage and returns its visible text (up to 5000 characters).
           Pages often contain menus, ads, and navigation clutter – look past it.
-FINISH  – ends the research. Write the report in the "report" field using these sections:
-          Question, Findings, Comparison, Recommendation, Sources.
+FINISH  – Write the report. Only choose this after you have read at least three
+          different web pages. Base the report on the text of those pages. Search
+          result titles and snippets are not enough on their own. Price tickers,
+          shop pages and product listings give you a number but no explanation, so
+          prefer news articles, analysis and official sources when you choose what
+          to read.
+
+Report sections: Question, Findings, Comparison, Recommendation.
+End every finding with the URL it came from in square brackets:
+  Python was created in 1991. [https://example.com/history]
+If a finding comes from prior knowledge rather than a page you read, end it with [no source].
+Do not include a Sources section — the program prints sources automatically.
 
 You have at most {MAX_STEPS} steps total. Choose FINISH before you run out."""
 
@@ -107,7 +117,7 @@ def search_web(query):
 
 
 def read_webpage(url):
-    """Fetch a webpage and return its visible text, stripped of HTML, capped at 2000 characters."""
+    """Fetch a webpage and return its visible text, stripped of HTML, capped at 5000 characters."""
     try:
         response = requests.get(
             url,
@@ -128,7 +138,7 @@ def read_webpage(url):
         tag.decompose()
 
     text = soup.get_text(separator=" ", strip=True)
-    return text[:2000]
+    return text[:5000]
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +287,9 @@ def format_history(history):
             else:
                 lines.append("  Page could not be loaded or returned no text.")
 
+        elif action == "NOTE":
+            lines.append(f"Step {n}: NOTE  {entry['result']}")
+
     return "\n".join(lines)
 
 
@@ -299,13 +312,28 @@ def build_messages(question, history, step):
     ]
 
 
-def print_report(question, report):
-    """Print the final research brief."""
+def print_report(question, report, pages_read, also_found):
+    """Print the final research brief with two separate source lists."""
     print("\n" + "=" * 60)
     print("RESEARCH BRIEF")
     print("=" * 60)
     print(f"Question: {question}\n")
     print(report)
+
+    print("\nPages read:")
+    if pages_read:
+        for url in sorted(pages_read):
+            print(f"  {url}")
+    else:
+        print("  (none)")
+
+    print("\nAlso found (in search results, not opened):")
+    if also_found:
+        for url in sorted(also_found):
+            print(f"  {url}")
+    else:
+        print("  (none)")
+
     print("=" * 60)
 
 
@@ -313,9 +341,30 @@ def print_report(question, report):
 # Agent loop
 # ---------------------------------------------------------------------------
 
+def source_lists(history):
+    """
+    Return (pages_read, also_found) derived from history.
+
+    pages_read  – URLs successfully fetched via READ (non-empty text returned).
+    also_found  – URLs that appeared in search results but were never attempted via READ.
+    Failed page loads are excluded from both lists.
+    """
+    urls_attempted        = {e["url"] for e in history if e["action"] == "READ"}
+    pages_read            = {e["url"] for e in history if e["action"] == "READ" and e["result"]}
+    search_result_urls    = {
+        r["url"]
+        for e in history if e["action"] == "SEARCH"
+        for r in (e.get("result") or [])
+        if r.get("url")
+    }
+    also_found = search_result_urls - urls_attempted
+    return pages_read, also_found
+
+
 def run_agent(settings, question):
     """Run the tool-using agent loop until FINISH or the step limit is reached."""
-    history = []
+    history      = []
+    urls_attempted = set()   # all URLs ever attempted via READ (prevents duplicates)
 
     for step in range(1, MAX_STEPS + 1):
         print(f"\n--- Step {step} of {MAX_STEPS} ---")
@@ -348,15 +397,45 @@ def run_agent(settings, question):
             history.append({"step": step, "action": "SEARCH", "query": query, "result": results})
 
         elif action_type == "READ":
-            url  = action.get("url", "")
-            text = read_webpage(url)
+            url = action.get("url", "")
+
+            # Refuse duplicate reads
+            if url in urls_attempted:
+                note = f"Refused READ of {url} — already read this page. Choose a different URL."
+                print(f"Refused: already read {url}")
+                history.append({"step": step, "action": "NOTE", "result": note})
+                continue
+
+            urls_attempted.add(url)
+            text    = read_webpage(url)
             summary = f"{len(text)} characters" if text else "failed to load"
             print(f"Result : fetched page → {summary}")
             history.append({"step": step, "action": "READ", "url": url, "result": text})
 
         elif action_type == "FINISH":
-            report = action.get("report", "")
-            print_report(question, report)
+            report       = action.get("report", "")
+            pages_read   = {e["url"] for e in history if e["action"] == "READ" and e["result"]}
+            pages_count  = len(pages_read)
+
+            # Refuse if the report is empty
+            if not report.strip():
+                note = "Refused FINISH — report was empty. Write the report in the 'report' field."
+                print("Refused: report was empty.")
+                history.append({"step": step, "action": "NOTE", "result": note})
+                continue
+
+            # Refuse if fewer than three pages were successfully read
+            if pages_count < 3:
+                note = (
+                    f"Refused FINISH — only {pages_count} page(s) read successfully; "
+                    f"3 are required. Choose READ next."
+                )
+                print(f"Refused: only {pages_count} page(s) read, need 3.")
+                history.append({"step": step, "action": "NOTE", "result": note})
+                continue
+
+            pages_read_set, also_found = source_lists(history)
+            print_report(question, report, pages_read_set, also_found)
             return {"history": history, "report": report, "steps_used": step, "finished": True}
 
         else:
